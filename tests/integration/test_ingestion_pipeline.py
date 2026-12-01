@@ -11,6 +11,9 @@ from claimwise.storage.database import initialize_database
 from claimwise.storage.repository import get_document_by_id
 from claimwise.storage.chunk_repository import get_chunks_by_document
 
+from claimwise.retrieval.bm25_retriever import BM25Retriever
+from claimwise.retrieval.index_manager import RetrievalIndexManager
+from claimwise.storage.chunk_repository import get_all_chunks
 
 def create_sample_pdf(pdf_path: Path) -> None:
     """Create a real PDF containing sample insurance policy text."""
@@ -147,7 +150,103 @@ def test_real_pdf_ingestion_pipeline(tmp_path):
             for point in search_results
         )
 
-        # Step 10: Verify that the original PDF text was preserved.
+        # Step 10: Verify BM25 was automatically refreshed after ingestion.
+        index_manager = ingestion_service.index_manager
+
+        assert index_manager.is_initialized is True
+
+        lexical_retriever = index_manager.lexical_retriever
+
+        assert lexical_retriever.is_indexed is True
+        assert len(lexical_retriever.chunks) == result.chunk_count
+
+        # Search using BM25 without manually calling build_index().
+        lexical_results = lexical_retriever.search(
+            query="What expenses are covered before hospitalization?",
+            top_k=3,
+            document_id=document_id,
+        )
+
+        assert len(lexical_results) > 0
+
+        assert all(
+            chunk["document_id"] == document_id
+            for chunk in lexical_results
+        )
+
+        # Step 11: Simulate application startup with a fresh BM25 index.
+        startup_retriever = BM25Retriever(
+            chunk_loader=lambda: get_all_chunks(database_path)
+        )
+
+        startup_manager = RetrievalIndexManager(
+            lexical_retriever=startup_retriever
+        )
+
+        indexed_count = startup_manager.initialize()
+
+        assert startup_manager.is_initialized is True
+        assert startup_retriever.is_indexed is True
+        assert indexed_count == result.chunk_count
+
+        # Verify search works after rebuilding the index.
+        startup_results = startup_retriever.search(
+            query="What expenses are covered before hospitalization?",
+            top_k=3,
+            document_id=document_id,
+        )
+
+        assert len(startup_results) > 0
+
+        # Step 12: Verify complete document deletion.
+        deleted = ingestion_service.delete_document(document_id)
+
+        assert deleted is True
+
+        # Verify document metadata was deleted from SQLite.
+        deleted_document = get_document_by_id(
+            document_id,
+            database_path=database_path,
+        )
+
+        assert deleted_document is None
+
+        # Verify associated chunks were deleted from SQLite.
+        remaining_chunks = get_chunks_by_document(
+            document_id,
+            database_path=database_path,
+        )
+
+        assert remaining_chunks == []
+
+        # Verify the original PDF was deleted.
+        assert not Path(result.storage_path).exists()
+
+        # Verify Qdrant no longer returns this document's vectors.
+        dense_results_after_deletion = indexing_service.search(
+            query="What expenses are covered before hospitalization?",
+            limit=3,
+            document_id=document_id,
+        )
+
+        assert dense_results_after_deletion == []
+
+        # Verify BM25 no longer returns this document's chunks.
+        lexical_retriever = (
+            ingestion_service.index_manager.lexical_retriever
+        )
+
+        lexical_results_after_deletion = lexical_retriever.search(
+            query="What expenses are covered before hospitalization?",
+            top_k=3,
+            document_id=document_id,
+        )
+
+        assert lexical_results_after_deletion == []
+
+        print("Document deletion verified successfully!")
+        
+        # Step 13: Verify that the original PDF text was preserved.
         combined_text = " ".join(
             chunk["text"] for chunk in stored_chunks
         )

@@ -19,6 +19,8 @@ from claimwise.chunking.text_chunker import (
 from claimwise.storage.repository import (
     save_document,
     update_ingestion_status,
+    get_document_by_id,
+    delete_document,
 )
 from claimwise.storage.chunk_repository import (
     save_chunks,
@@ -197,6 +199,74 @@ class IngestionService:
                     storage_path.unlink()
 
             raise
+
+    def delete_document(
+        self,
+        document_id: str,
+    ) -> bool:
+        """
+        Delete a document and clean up its associated resources.
+
+        SQLite is treated as the source of truth.
+        """
+
+        # Step 1: Retrieve document metadata before deletion.
+        document = get_document_by_id(
+            document_id,
+            database_path=self.database_path,
+        )
+
+        if document is None:
+            return False
+
+        storage_path = Path(document["storage_path"])
+
+        # Step 2: Delete the document and its chunks from SQLite.
+        deleted = delete_document(
+            document_id=document_id,
+            database_path=self.database_path,
+        )
+
+        if not deleted:
+            return False
+
+        cleanup_errors = []
+
+        # Step 3: Delete associated vectors from Qdrant.
+        try:
+            self.indexing_service.delete_document_vectors(
+                document_id
+            )
+        except Exception as error:
+            cleanup_errors.append(
+                f"Qdrant cleanup failed: {error}"
+            )
+
+        # Step 4: Rebuild BM25 using the remaining SQLite chunks.
+        try:
+            self.index_manager.refresh()
+        except Exception as error:
+            cleanup_errors.append(
+                f"BM25 refresh failed: {error}"
+            )
+
+        # Step 5: Delete the original PDF from local storage.
+        try:
+            if storage_path.exists():
+                storage_path.unlink()
+        except OSError as error:
+            cleanup_errors.append(
+                f"PDF deletion failed: {error}"
+            )
+
+        if cleanup_errors:
+            raise RuntimeError(
+                "Document was deleted from SQLite, but some "
+                "cleanup operations failed: "
+                + "; ".join(cleanup_errors)
+            )
+
+        return True
 
     def close(self) -> None:
         """Close the underlying indexing service."""
