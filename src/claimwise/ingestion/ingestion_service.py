@@ -3,6 +3,9 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from claimwise.retrieval.index_manager import RetrievalIndexManager
+from claimwise.retrieval.bm25_retriever import BM25Retriever
+
 from claimwise.config import settings
 from claimwise.ingestion.pdf_loader import extract_pdf
 from claimwise.ingestion.metadata import (
@@ -20,6 +23,7 @@ from claimwise.storage.repository import (
 from claimwise.storage.chunk_repository import (
     save_chunks,
     delete_chunks_for_document,
+    get_all_chunks,
 )
 from claimwise.indexing.indexing_service import IndexingService
 
@@ -43,6 +47,7 @@ class IngestionService:
         indexing_service: IndexingService | None = None,
         upload_dir: str | Path | None = None,
         database_path: str | Path | None = None,
+        index_manager: RetrievalIndexManager | None = None,
     ):
         self.indexing_service = (
             indexing_service or IndexingService()
@@ -54,6 +59,17 @@ class IngestionService:
         )
 
         self.database_path = database_path
+        
+        self.index_manager = (
+            index_manager
+            or RetrievalIndexManager(
+                lexical_retriever=BM25Retriever(
+                    chunk_loader=lambda: get_all_chunks(
+                        self.database_path
+                    )
+                )
+            )
+        )
 
         self.upload_dir.mkdir(
             parents=True,
@@ -129,6 +145,8 @@ class IngestionService:
                     "The number of indexed chunks does not match "
                     "the number of saved chunks."
                 )
+            # Step 7.5: Refresh the lexical retrieval index.
+            self.index_manager.refresh()
 
             # Step 8: Mark ingestion as completed.
             update_ingestion_status(

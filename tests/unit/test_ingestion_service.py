@@ -77,12 +77,20 @@ def mock_indexing_service():
     service.index_chunks.return_value = 2
     return service
 
+@pytest.fixture
+def mock_index_manager():
+    return Mock()
 
 @pytest.fixture
-def ingestion_service(tmp_path, mock_indexing_service):
+def ingestion_service(
+    tmp_path,
+    mock_indexing_service,
+    mock_index_manager,
+):
     return IngestionService(
         indexing_service=mock_indexing_service,
         upload_dir=tmp_path / "uploads",
+        index_manager=mock_index_manager,
     )
 
 
@@ -92,6 +100,7 @@ def ingestion_service(tmp_path, mock_indexing_service):
 @patch("claimwise.ingestion.ingestion_service.save_document")
 @patch("claimwise.ingestion.ingestion_service.create_document_metadata")
 @patch("claimwise.ingestion.ingestion_service.extract_pdf")
+
 def test_successful_ingestion(
     mock_extract_pdf,
     mock_create_metadata,
@@ -105,6 +114,7 @@ def test_successful_ingestion(
     sample_metadata,
     sample_chunks,
     mock_indexing_service,
+    mock_index_manager,
 ):
     mock_extract_pdf.return_value = sample_extraction
     mock_create_metadata.return_value = sample_metadata
@@ -130,7 +140,9 @@ def test_successful_ingestion(
     )
 
     assert mock_update_status.call_count == 2
-
+    
+    # Verify that BM25 refresh was triggered.
+    mock_index_manager.refresh.assert_called_once()
 
 @patch("claimwise.ingestion.ingestion_service.extract_pdf")
 def test_pdf_extraction_failure(
