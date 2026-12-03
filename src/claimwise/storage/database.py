@@ -91,6 +91,20 @@ def initialize_database(
 
                 UNIQUE (content_hash, source_type)
             );
+            
+            CREATE TABLE IF NOT EXISTS pending_deletions (
+                document_id TEXT PRIMARY KEY,
+
+                storage_path TEXT NOT NULL,
+
+                attempts INTEGER NOT NULL DEFAULT 0
+                    CHECK (attempts >= 0),
+
+                last_error TEXT,
+
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS document_chunks (
                 chunk_id TEXT PRIMARY KEY,

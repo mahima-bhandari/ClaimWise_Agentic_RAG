@@ -1,4 +1,4 @@
-
+from datetime import datetime, timezone
 import sqlite3
 from pathlib import Path
 
@@ -274,6 +274,182 @@ def delete_document(
         cursor = connection.execute(
             """
             DELETE FROM documents
+            WHERE document_id = ?
+            """,
+            (document_id,),
+        )
+
+        connection.commit()
+
+        return cursor.rowcount > 0
+
+    finally:
+        connection.close()
+
+def begin_document_deletion(
+    document_id: str,
+    database_path: str | Path | None = None,
+) -> dict | None:
+    """
+    Atomically record a pending deletion and delete the document.
+
+    Returns the deletion record containing the document ID
+    and storage path, or None if the document does not exist.
+    """
+
+    connection = get_connection(database_path)
+
+    try:
+        # Acquire the write lock before reading or modifying data.
+        connection.execute("BEGIN IMMEDIATE")
+
+        document = connection.execute(
+            """
+            SELECT document_id, storage_path
+            FROM documents
+            WHERE document_id = ?
+            """,
+            (document_id,),
+        ).fetchone()
+
+        if document is None:
+            connection.rollback()
+            return None
+
+        storage_path = document["storage_path"]
+
+        timestamp = datetime.now(timezone.utc).isoformat()
+
+        # Preserve cleanup information before deleting the document.
+        connection.execute(
+            """
+            INSERT INTO pending_deletions (
+                document_id,
+                storage_path,
+                attempts,
+                last_error,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, 0, NULL, ?, ?)
+            """,
+            (
+                document_id,
+                storage_path,
+                timestamp,
+                timestamp,
+            ),
+        )
+
+        # ON DELETE CASCADE also removes the document's chunks.
+        connection.execute(
+            """
+            DELETE FROM documents
+            WHERE document_id = ?
+            """,
+            (document_id,),
+        )
+
+        connection.commit()
+
+        return {
+            "document_id": document_id,
+            "storage_path": storage_path,
+        }
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+        
+
+def get_pending_deletions(
+    database_path: str | Path | None = None,
+) -> list[dict]:
+    """
+    Retrieve all pending document deletion records,
+    oldest first.
+    """
+
+    connection = get_connection(database_path)
+
+    try:
+        results = connection.execute(
+            """
+            SELECT *
+            FROM pending_deletions
+            ORDER BY created_at ASC
+            """
+        ).fetchall()
+
+        return [dict(row) for row in results]
+
+    finally:
+        connection.close()
+
+
+def record_deletion_failure(
+    document_id: str,
+    error_message: str,
+    database_path: str | Path | None = None,
+) -> bool:
+    """
+    Record a failed cleanup attempt.
+
+    Increments the attempt counter and stores the latest error.
+    Returns False if no pending deletion exists.
+    """
+
+    if not error_message or not error_message.strip():
+        raise ValueError("Error message cannot be empty.")
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    connection = get_connection(database_path)
+
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE pending_deletions
+            SET attempts = attempts + 1,
+                last_error = ?,
+                updated_at = ?
+            WHERE document_id = ?
+            """,
+            (
+                error_message,
+                timestamp,
+                document_id,
+            ),
+        )
+
+        connection.commit()
+
+        return cursor.rowcount > 0
+
+    finally:
+        connection.close()
+
+
+def complete_pending_deletion(
+    document_id: str,
+    database_path: str | Path | None = None,
+) -> bool:
+    """
+    Remove a pending deletion record after all cleanup
+    operations have succeeded.
+
+    Returns False if no pending deletion exists.
+    """
+
+    connection = get_connection(database_path)
+
+    try:
+        cursor = connection.execute(
+            """
+            DELETE FROM pending_deletions
             WHERE document_id = ?
             """,
             (document_id,),

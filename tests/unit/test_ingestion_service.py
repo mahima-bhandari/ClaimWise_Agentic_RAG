@@ -280,52 +280,6 @@ def test_close_delegates_to_indexing_service(ingestion_service):
 
     ingestion_service.indexing_service.close.assert_called_once()
 
-def test_successful_document_deletion(
-    ingestion_service,
-    tmp_path,
-    mock_indexing_service,
-    mock_index_manager,
-):
-    document_id = "doc-123"
-
-    # Create a dummy stored PDF.
-    pdf_path = tmp_path / "stored_policy.pdf"
-    pdf_path.write_bytes(b"fake pdf content")
-
-    document = {
-        "document_id": document_id,
-        "storage_path": str(pdf_path),
-    }
-
-    with patch(
-        "claimwise.ingestion.ingestion_service.get_document_by_id",
-        return_value=document,
-    ) as mock_get, patch(
-        "claimwise.ingestion.ingestion_service.delete_document",
-        return_value=True,
-    ) as mock_delete:
-
-        result = ingestion_service.delete_document(document_id)
-
-    assert result is True
-
-    mock_get.assert_called_once_with(
-        document_id,
-        database_path=None,
-    )
-
-    mock_delete.assert_called_once_with(
-        document_id=document_id,
-        database_path=None,
-    )
-
-    mock_indexing_service.delete_document_vectors.assert_called_once_with(
-        document_id
-    )
-
-    mock_index_manager.refresh.assert_called_once()
-
-    assert not pdf_path.exists()
     
 def test_delete_nonexistent_document(
     ingestion_service,
@@ -417,3 +371,303 @@ def test_bm25_refresh_failure(
     )
 
     assert not pdf_path.exists()
+    
+    
+def test_successful_document_deletion(
+    ingestion_service,
+    tmp_path,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    document_id = "doc-123"
+
+    pdf_path = tmp_path / "stored_policy.pdf"
+    pdf_path.write_bytes(b"fake pdf content")
+
+    deletion = {
+        "document_id": document_id,
+        "storage_path": str(pdf_path),
+    }
+
+    with patch(
+        "claimwise.ingestion.ingestion_service.begin_document_deletion",
+        return_value=deletion,
+    ) as mock_begin, patch(
+        "claimwise.ingestion.ingestion_service.complete_pending_deletion",
+        return_value=True,
+    ) as mock_complete:
+
+        result = ingestion_service.delete_document(document_id)
+
+    assert result is True
+
+    mock_begin.assert_called_once_with(
+        document_id=document_id,
+        database_path=None,
+    )
+
+    mock_indexing_service.delete_document_vectors.assert_called_once_with(
+        document_id
+    )
+
+    mock_index_manager.refresh.assert_called_once()
+
+    mock_complete.assert_called_once_with(
+        document_id=document_id,
+        database_path=None,
+    )
+
+    assert not pdf_path.exists()
+
+
+def test_delete_nonexistent_document(
+    ingestion_service,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    with patch(
+        "claimwise.ingestion.ingestion_service.begin_document_deletion",
+        return_value=None,
+    ) as mock_begin:
+
+        result = ingestion_service.delete_document("missing-doc")
+
+    assert result is False
+
+    mock_begin.assert_called_once_with(
+        document_id="missing-doc",
+        database_path=None,
+    )
+
+    mock_indexing_service.delete_document_vectors.assert_not_called()
+    mock_index_manager.refresh.assert_not_called()
+
+
+def test_qdrant_cleanup_failure(
+    ingestion_service,
+    tmp_path,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    document_id = "doc-123"
+
+    pdf_path = tmp_path / "stored_policy.pdf"
+    pdf_path.write_bytes(b"fake pdf content")
+
+    deletion = {
+        "document_id": document_id,
+        "storage_path": str(pdf_path),
+    }
+
+    mock_indexing_service.delete_document_vectors.side_effect = (
+        RuntimeError("Qdrant unavailable")
+    )
+
+    with patch(
+        "claimwise.ingestion.ingestion_service.begin_document_deletion",
+        return_value=deletion,
+    ), patch(
+        "claimwise.ingestion.ingestion_service.record_deletion_failure",
+        return_value=True,
+    ) as mock_record_failure, patch(
+        "claimwise.ingestion.ingestion_service.complete_pending_deletion",
+    ) as mock_complete:
+
+        with pytest.raises(
+            RuntimeError,
+            match="Qdrant cleanup failed",
+        ):
+            ingestion_service.delete_document(document_id)
+
+    # Other cleanup operations should still be attempted.
+    mock_index_manager.refresh.assert_called_once()
+
+    # The PDF can still be deleted even if Qdrant cleanup fails.
+    assert not pdf_path.exists()
+
+    mock_record_failure.assert_called_once()
+
+    assert "Qdrant cleanup failed" in (
+        mock_record_failure.call_args.kwargs["error_message"]
+    )
+
+    # The pending record must remain for retry.
+    mock_complete.assert_not_called()
+
+
+def test_bm25_refresh_failure(
+    ingestion_service,
+    tmp_path,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    document_id = "doc-123"
+
+    pdf_path = tmp_path / "stored_policy.pdf"
+    pdf_path.write_bytes(b"fake pdf content")
+
+    deletion = {
+        "document_id": document_id,
+        "storage_path": str(pdf_path),
+    }
+
+    mock_index_manager.refresh.side_effect = RuntimeError(
+        "BM25 rebuild failed"
+    )
+
+    with patch(
+        "claimwise.ingestion.ingestion_service.begin_document_deletion",
+        return_value=deletion,
+    ), patch(
+        "claimwise.ingestion.ingestion_service.record_deletion_failure",
+        return_value=True,
+    ) as mock_record_failure, patch(
+        "claimwise.ingestion.ingestion_service.complete_pending_deletion",
+    ) as mock_complete:
+
+        with pytest.raises(
+            RuntimeError,
+            match="BM25 refresh failed",
+        ):
+            ingestion_service.delete_document(document_id)
+
+    mock_indexing_service.delete_document_vectors.assert_called_once_with(
+        document_id
+    )
+
+    # PDF deletion is still attempted.
+    assert not pdf_path.exists()
+
+    mock_record_failure.assert_called_once()
+
+    assert "BM25 refresh failed" in (
+        mock_record_failure.call_args.kwargs["error_message"]
+    )
+
+    mock_complete.assert_not_called()
+
+
+def test_recover_pending_deletion_successfully(
+    ingestion_service,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    deletion = {
+        "document_id": "doc-123",
+        "storage_path": "nonexistent_policy.pdf",
+    }
+
+    with patch(
+        "claimwise.ingestion.ingestion_service.get_pending_deletions",
+        return_value=[deletion],
+    ) as mock_get_pending, patch(
+        "claimwise.ingestion.ingestion_service.complete_pending_deletion",
+        return_value=True,
+    ) as mock_complete:
+
+        summary = ingestion_service.recover_pending_deletions()
+
+    assert summary == {
+        "attempted": 1,
+        "completed": 1,
+        "failed": 0,
+    }
+
+    mock_get_pending.assert_called_once_with(
+        database_path=None,
+    )
+
+    mock_indexing_service.delete_document_vectors.assert_called_once_with(
+        "doc-123"
+    )
+
+    mock_index_manager.refresh.assert_called_once()
+
+    mock_complete.assert_called_once_with(
+        document_id="doc-123",
+        database_path=None,
+    )
+
+
+def test_recover_pending_deletion_failure(
+    ingestion_service,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    deletion = {
+        "document_id": "doc-123",
+        "storage_path": "nonexistent_policy.pdf",
+    }
+
+    mock_indexing_service.delete_document_vectors.side_effect = (
+        RuntimeError("Qdrant unavailable")
+    )
+
+    with patch(
+        "claimwise.ingestion.ingestion_service.get_pending_deletions",
+        return_value=[deletion],
+    ), patch(
+        "claimwise.ingestion.ingestion_service.record_deletion_failure",
+        return_value=True,
+    ) as mock_record_failure, patch(
+        "claimwise.ingestion.ingestion_service.complete_pending_deletion",
+    ) as mock_complete:
+
+        summary = ingestion_service.recover_pending_deletions()
+
+    assert summary == {
+        "attempted": 1,
+        "completed": 0,
+        "failed": 1,
+    }
+
+    mock_index_manager.refresh.assert_called_once()
+
+    mock_record_failure.assert_called_once()
+
+    assert "Qdrant cleanup failed" in (
+        mock_record_failure.call_args.kwargs["error_message"]
+    )
+
+    mock_complete.assert_not_called()
+
+
+def test_recover_multiple_pending_deletions(
+    ingestion_service,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    pending_deletions = [
+        {
+            "document_id": "doc-123",
+            "storage_path": "policy_one.pdf",
+        },
+        {
+            "document_id": "doc-456",
+            "storage_path": "policy_two.pdf",
+        },
+    ]
+
+    with patch(
+        "claimwise.ingestion.ingestion_service.get_pending_deletions",
+        return_value=pending_deletions,
+    ), patch(
+        "claimwise.ingestion.ingestion_service.complete_pending_deletion",
+        return_value=True,
+    ) as mock_complete:
+
+        summary = ingestion_service.recover_pending_deletions()
+
+    assert summary == {
+        "attempted": 2,
+        "completed": 2,
+        "failed": 0,
+    }
+
+    assert (
+        mock_indexing_service.delete_document_vectors.call_count == 2
+    )
+
+    assert mock_index_manager.refresh.call_count == 2
+
+    assert mock_complete.call_count == 2

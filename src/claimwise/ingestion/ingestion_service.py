@@ -19,8 +19,12 @@ from claimwise.chunking.text_chunker import (
 from claimwise.storage.repository import (
     save_document,
     update_ingestion_status,
-    get_document_by_id,
-    delete_document,
+    #get_document_by_id,
+    #delete_document,
+    begin_document_deletion,
+    get_pending_deletions,
+    record_deletion_failure,
+    complete_pending_deletion,
 )
 from claimwise.storage.chunk_repository import (
     save_chunks,
@@ -200,39 +204,24 @@ class IngestionService:
 
             raise
 
-    def delete_document(
+
+    def _process_pending_deletion(
         self,
-        document_id: str,
-    ) -> bool:
+        deletion: dict,
+    ) -> list[str]:
         """
-        Delete a document and clean up its associated resources.
+        Process all cleanup operations for one pending deletion.
 
-        SQLite is treated as the source of truth.
+        Returns a list of cleanup errors. An empty list means
+        the deletion was completed successfully.
         """
 
-        # Step 1: Retrieve document metadata before deletion.
-        document = get_document_by_id(
-            document_id,
-            database_path=self.database_path,
-        )
-
-        if document is None:
-            return False
-
-        storage_path = Path(document["storage_path"])
-
-        # Step 2: Delete the document and its chunks from SQLite.
-        deleted = delete_document(
-            document_id=document_id,
-            database_path=self.database_path,
-        )
-
-        if not deleted:
-            return False
+        document_id = deletion["document_id"]
+        storage_path = Path(deletion["storage_path"])
 
         cleanup_errors = []
 
-        # Step 3: Delete associated vectors from Qdrant.
+        # Step 1: Remove the document's vectors from Qdrant.
         try:
             self.indexing_service.delete_document_vectors(
                 document_id
@@ -242,7 +231,7 @@ class IngestionService:
                 f"Qdrant cleanup failed: {error}"
             )
 
-        # Step 4: Rebuild BM25 using the remaining SQLite chunks.
+        # Step 2: Rebuild BM25 from the remaining SQLite chunks.
         try:
             self.index_manager.refresh()
         except Exception as error:
@@ -250,23 +239,121 @@ class IngestionService:
                 f"BM25 refresh failed: {error}"
             )
 
-        # Step 5: Delete the original PDF from local storage.
+        # Step 3: Delete the original PDF.
         try:
-            if storage_path.exists():
+            if storage_path.is_file():
                 storage_path.unlink()
         except OSError as error:
             cleanup_errors.append(
                 f"PDF deletion failed: {error}"
             )
 
+        # If any cleanup operation failed, preserve the queue record.
+        if cleanup_errors:
+            error_message = "; ".join(cleanup_errors)
+
+            try:
+                record_deletion_failure(
+                    document_id=document_id,
+                    error_message=error_message[:1000],
+                    database_path=self.database_path,
+                )
+            except Exception as error:
+                cleanup_errors.append(
+                    f"Could not record cleanup failure: {error}"
+                )
+
+            return cleanup_errors
+
+        # All cleanup operations succeeded. Remove the queue record.
+        try:
+            complete_pending_deletion(
+                document_id=document_id,
+                database_path=self.database_path,
+            )
+        except Exception as error:
+            cleanup_errors.append(
+                f"Could not complete deletion record: {error}"
+            )
+
+            try:
+                record_deletion_failure(
+                    document_id=document_id,
+                    error_message=str(error)[:1000],
+                    database_path=self.database_path,
+                )
+            except Exception as recording_error:
+                cleanup_errors.append(
+                    f"Could not record completion failure: "
+                    f"{recording_error}"
+                )
+
+        return cleanup_errors
+
+    def delete_document(
+        self,
+        document_id: str,
+    ) -> bool:
+        """
+        Begin document deletion and process associated cleanup.
+
+        Returns False if the document does not exist.
+        Raises RuntimeError if cleanup remains incomplete.
+        """
+
+        # Step 1: Atomically create the cleanup record and
+        # delete the document and its chunks from SQLite.
+        deletion = begin_document_deletion(
+            document_id=document_id,
+            database_path=self.database_path,
+        )
+
+        if deletion is None:
+            return False
+
+        # Step 2: Process the pending cleanup operations.
+        cleanup_errors = self._process_pending_deletion(
+            deletion
+        )
+
         if cleanup_errors:
             raise RuntimeError(
-                "Document was deleted from SQLite, but some "
-                "cleanup operations failed: "
+                f"Document {document_id} was deleted from SQLite, "
+                f"but some cleanup operations remain incomplete: "
                 + "; ".join(cleanup_errors)
             )
 
         return True
+
+    def recover_pending_deletions(self) -> dict[str, int]:
+        """
+        Retry all unfinished document deletions.
+
+        Intended to be called during application startup.
+        """
+
+        pending_deletions = get_pending_deletions(
+            database_path=self.database_path
+        )
+
+        summary = {
+            "attempted": len(pending_deletions),
+            "completed": 0,
+            "failed": 0,
+        }
+
+        for deletion in pending_deletions:
+            cleanup_errors = self._process_pending_deletion(
+                deletion
+            )
+
+            if cleanup_errors:
+                summary["failed"] += 1
+            else:
+                summary["completed"] += 1
+
+        return summary
+
 
     def close(self) -> None:
         """Close the underlying indexing service."""
