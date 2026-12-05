@@ -5,9 +5,7 @@ from pathlib import Path
 from claimwise.config import settings
 
 
-DEFAULT_DATABASE_PATH = (
-    settings.absolute_data_dir / "claimwise.db"
-)
+DEFAULT_DATABASE_PATH = settings.absolute_data_dir / "claimwise.db"
 
 
 def get_connection(
@@ -48,7 +46,6 @@ def initialize_database(
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS documents (
-
                 document_id TEXT PRIMARY KEY,
 
                 content_hash TEXT NOT NULL,
@@ -91,7 +88,7 @@ def initialize_database(
 
                 UNIQUE (content_hash, source_type)
             );
-            
+
             CREATE TABLE IF NOT EXISTS pending_deletions (
                 document_id TEXT PRIMARY KEY,
 
@@ -129,7 +126,80 @@ def initialize_database(
 
                 UNIQUE (document_id, chunk_index)
             );
-            
+
+            CREATE TABLE IF NOT EXISTS document_elements (
+                element_id TEXT PRIMARY KEY,
+
+                document_id TEXT NOT NULL,
+
+                page_number INTEGER NOT NULL
+                    CHECK (page_number >= 1),
+
+                element_index INTEGER NOT NULL
+                    CHECK (element_index >= 0),
+
+                element_type TEXT NOT NULL
+                    CHECK (
+                        element_type IN (
+                            'text',
+                            'table',
+                            'image',
+                            'diagram',
+                            'chart'
+                        )
+                    ),
+
+                content_text TEXT,
+
+                structured_data_json TEXT,
+
+                storage_path TEXT,
+
+                bounding_box_json TEXT,
+
+                section_title TEXT,
+
+                metadata_json TEXT,
+
+                FOREIGN KEY (document_id)
+                    REFERENCES documents(document_id)
+                    ON DELETE CASCADE,
+
+                UNIQUE (
+                    document_id,
+                    page_number,
+                    element_index
+                )
+            );
+
+            CREATE TABLE IF NOT EXISTS document_chunk_elements (
+                chunk_id TEXT NOT NULL,
+
+                element_id TEXT NOT NULL,
+
+                relationship_type TEXT NOT NULL
+                    CHECK (
+                        relationship_type IN (
+                            'derived_from',
+                            'references'
+                        )
+                    ),
+
+                PRIMARY KEY (
+                    chunk_id,
+                    element_id,
+                    relationship_type
+                ),
+
+                FOREIGN KEY (chunk_id)
+                    REFERENCES document_chunks(chunk_id)
+                    ON DELETE CASCADE,
+
+                FOREIGN KEY (element_id)
+                    REFERENCES document_elements(element_id)
+                    ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS
                 idx_documents_policy_group
             ON documents(policy_group_id);
@@ -137,7 +207,7 @@ def initialize_database(
             CREATE INDEX IF NOT EXISTS
                 idx_documents_uploaded_at
             ON documents(uploaded_at);
-            
+
             CREATE INDEX IF NOT EXISTS
                 idx_chunks_document_id
             ON document_chunks(document_id);
@@ -145,6 +215,18 @@ def initialize_database(
             CREATE INDEX IF NOT EXISTS
                 idx_chunks_page_number
             ON document_chunks(document_id, page_number);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_elements_document_id
+            ON document_elements(document_id);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_elements_page_number
+            ON document_elements(document_id, page_number);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_chunk_elements_element_id
+            ON document_chunk_elements(element_id);
             """
         )
 
@@ -187,7 +269,7 @@ def initialize_database(
             ON documents(ingestion_status)
             """
         )
-        
+
         connection.commit()
 
     finally:
