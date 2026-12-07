@@ -1,5 +1,5 @@
-import re
-from dataclasses import dataclass
+
+from dataclasses import dataclass, field
 from math import ceil
 from uuid import uuid4
 
@@ -16,6 +16,7 @@ class TextChunk:
     text: str
     page_number: int
     estimated_tokens: int
+    source_element_ids: list[str] = field(default_factory=list)
 
 
 def estimate_tokens(text: str) -> int:
@@ -30,17 +31,38 @@ def estimate_tokens(text: str) -> int:
     return ceil(word_count * 1.3)
 
 
-def split_into_paragraphs(text: str) -> list[str]:
-    """Split extracted text into non-empty paragraphs."""
+def _create_chunk(
+    words_with_sources: list[tuple[str, str]],
+    document_id: str,
+    chunk_index: int,
+    page_number: int,
+) -> TextChunk | None:
+    """Create a chunk while preserving its source element IDs."""
 
-    # Join single line breaks but preserve blank-line boundaries.
-    text = re.sub(r"(?<!\n)\n(?!\n)", " ", text)
+    if not words_with_sources:
+        return None
 
-    return [
-        paragraph.strip()
-        for paragraph in re.split(r"\n\s*\n", text)
-        if paragraph.strip()
-    ]
+    chunk_text = " ".join(
+        word for word, _ in words_with_sources
+    ).strip()
+
+    if not chunk_text:
+        return None
+
+    source_element_ids = list(dict.fromkeys(
+        element_id
+        for _, element_id in words_with_sources
+    ))
+
+    return TextChunk(
+        chunk_id=str(uuid4()),
+        document_id=document_id,
+        chunk_index=chunk_index,
+        text=chunk_text,
+        page_number=page_number,
+        estimated_tokens=estimate_tokens(chunk_text),
+        source_element_ids=source_element_ids,
+    )
 
 
 def chunk_document(
@@ -50,10 +72,12 @@ def chunk_document(
     overlap_tokens: int = 60,
 ) -> list[TextChunk]:
     """
-    Convert extracted PDF pages into searchable text chunks.
+    Convert identified PDF document elements into searchable chunks.
 
     Chunks are created page by page to preserve citation accuracy.
-    Paragraph boundaries are preferred where possible.
+
+    Each chunk retains the IDs of every source element contributing
+    words to it, including elements represented through overlap.
     """
 
     if not document_id.strip():
@@ -70,101 +94,100 @@ def chunk_document(
             "Overlap must be smaller than the target chunk size."
         )
 
-    # Convert approximate token settings into word limits.
     words_per_chunk = max(1, int(target_tokens / 1.3))
     overlap_words = int(overlap_tokens / 1.3)
 
     chunks = []
     chunk_index = 0
 
-    for page in extraction_result.pages:
+    # Group identified elements by page.
+    elements_by_page = {}
 
-        if not page.text.strip():
-            continue
+    for element in extraction_result.elements:
+        elements_by_page.setdefault(
+            element.page_number, []
+        ).append(element)
 
-        paragraphs = split_into_paragraphs(page.text)
+    for page_number in sorted(elements_by_page):
 
-        current_words = []
+        page_elements = sorted(
+            elements_by_page[page_number],
+            key=lambda element: element.element_index,
+        )
 
-        def save_chunk(words: list[str]) -> None:
+        # Each word retains the element from which it originated.
+        current_words: list[tuple[str, str]] = []
+
+        def save_chunk() -> None:
             nonlocal chunk_index
 
-            if not words:
-                return
-
-            chunk_text = " ".join(words).strip()
-
-            if not chunk_text:
-                return
-
-            chunks.append(
-                TextChunk(
-                    chunk_id=str(uuid4()),
-                    document_id=document_id,
-                    chunk_index=chunk_index,
-                    text=chunk_text,
-                    page_number=page.page_number,
-                    estimated_tokens=estimate_tokens(chunk_text),
-                )
+            chunk = _create_chunk(
+                words_with_sources=current_words,
+                document_id=document_id,
+                chunk_index=chunk_index,
+                page_number=page_number,
             )
 
-            chunk_index += 1
+            if chunk is not None:
+                chunks.append(chunk)
+                chunk_index += 1
 
-        for paragraph in paragraphs:
+        def retain_overlap() -> list[tuple[str, str]]:
+            if overlap_words <= 0:
+                return []
 
-            paragraph_words = paragraph.split()
+            return current_words[-overlap_words:]
 
-            # Split exceptionally long paragraphs into smaller pieces.
-            while len(paragraph_words) > words_per_chunk:
+        for element in page_elements:
+
+            if not element.content_text.strip():
+                continue
+
+            element_words = element.content_text.split()
+
+            if not element_words:
+                continue
+
+            # Prefer keeping an element together when it fits
+            # within one chunk.
+            if (
+                current_words
+                and len(current_words) + len(element_words)
+                > words_per_chunk
+                and len(element_words) <= words_per_chunk
+            ):
+                save_chunk()
+                current_words = retain_overlap()
+
+            # Split long elements when necessary.
+            while element_words:
 
                 available_space = (
                     words_per_chunk - len(current_words)
                 )
 
                 if available_space <= 0:
-                    save_chunk(current_words)
-
-                    current_words = (
-                        current_words[-overlap_words:]
-                        if overlap_words > 0
-                        else []
-                    )
+                    save_chunk()
+                    current_words = retain_overlap()
 
                     available_space = (
                         words_per_chunk - len(current_words)
                     )
 
+                words_to_add = element_words[:available_space]
+
                 current_words.extend(
-                    paragraph_words[:available_space]
+                    (word, element.element_id)
+                    for word in words_to_add
                 )
 
-                paragraph_words = paragraph_words[available_space:]
+                element_words = element_words[available_space:]
 
-                save_chunk(current_words)
+                if element_words:
+                    save_chunk()
+                    current_words = retain_overlap()
 
-                current_words = (
-                    current_words[-overlap_words:]
-                    if overlap_words > 0
-                    else []
-                )
-
-            # Add the remaining paragraph if it fits.
-            if (
-                current_words
-                and len(current_words) + len(paragraph_words)
-                > words_per_chunk
-            ):
-                save_chunk(current_words)
-
-                current_words = (
-                    current_words[-overlap_words:]
-                    if overlap_words > 0
-                    else []
-                )
-
-            current_words.extend(paragraph_words)
-
-        # Save the remaining words on this page.
-        save_chunk(current_words)
+        # Save the remaining content on this page.
+        save_chunk()
 
     return chunks

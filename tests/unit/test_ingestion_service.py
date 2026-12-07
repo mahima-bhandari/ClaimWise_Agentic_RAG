@@ -1,6 +1,6 @@
 
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, patch, call
 
 import pytest
 
@@ -11,6 +11,9 @@ from claimwise.ingestion.ingestion_service import (
 from claimwise.ingestion.metadata import DocumentMetadata
 from claimwise.ingestion.pdf_loader import PDFExtractionResult
 from claimwise.chunking.text_chunker import TextChunk
+from claimwise.ingestion.pdf_loader import ExtractedPDFElement
+from claimwise.storage.element_repository import DocumentElement
+from claimwise.storage.chunk_element_repository import ChunkElementMapping
 
 
 @pytest.fixture
@@ -23,6 +26,43 @@ def sample_pdf(tmp_path):
 
 @pytest.fixture
 def sample_extraction():
+    elements = [
+        ExtractedPDFElement(
+            element_id="element-1",
+            page_number=1,
+            element_index=0,
+            element_type="text",
+            content_text="Policy coverage details.",
+            bounding_box={
+                "x0": 50,
+                "y0": 50,
+                "x1": 450,
+                "y1": 100,
+            },
+            metadata={
+                "element_role": "paragraph",
+                "extraction_method": "native",
+            },
+        ),
+        ExtractedPDFElement(
+            element_id="element-2",
+            page_number=1,
+            element_index=1,
+            element_type="text",
+            content_text="Policy exclusion details.",
+            bounding_box={
+                "x0": 50,
+                "y0": 110,
+                "x1": 450,
+                "y1": 160,
+            },
+            metadata={
+                "element_role": "paragraph",
+                "extraction_method": "native",
+            },
+        ),
+    ]
+
     return PDFExtractionResult(
         file_path="policy.pdf",
         file_name="policy.pdf",
@@ -30,6 +70,7 @@ def sample_extraction():
         pages=[],
         title="Test Policy",
         author="Test Author",
+        elements=elements,
     )
 
 
@@ -59,6 +100,7 @@ def sample_chunks():
             text="Policy coverage details.",
             page_number=1,
             estimated_tokens=5,
+            source_element_ids=["element-1"],
         ),
         TextChunk(
             chunk_id="chunk-2",
@@ -67,9 +109,9 @@ def sample_chunks():
             text="Policy exclusion details.",
             page_number=1,
             estimated_tokens=5,
+            source_element_ids=["element-2"],
         ),
     ]
-
 
 @pytest.fixture
 def mock_indexing_service():
@@ -93,7 +135,8 @@ def ingestion_service(
         index_manager=mock_index_manager,
     )
 
-
+@patch("claimwise.ingestion.ingestion_service.save_chunk_element_mappings")
+@patch("claimwise.ingestion.ingestion_service.save_elements")
 @patch("claimwise.ingestion.ingestion_service.update_ingestion_status")
 @patch("claimwise.ingestion.ingestion_service.save_chunks")
 @patch("claimwise.ingestion.ingestion_service.chunk_document")
@@ -108,6 +151,8 @@ def test_successful_ingestion(
     mock_chunk_document,
     mock_save_chunks,
     mock_update_status,
+    mock_save_elements,
+    mock_save_mappings,
     ingestion_service,
     sample_pdf,
     sample_extraction,
@@ -129,7 +174,37 @@ def test_successful_ingestion(
     assert Path(result.storage_path).exists()
 
     mock_extract_pdf.assert_called_once_with(sample_pdf)
-    mock_save_document.assert_called_once()
+    
+    mock_save_elements.assert_called_once()
+
+    saved_elements = mock_save_elements.call_args.kwargs["elements"]
+
+    assert len(saved_elements) == 2
+    assert all(
+        isinstance(element, DocumentElement)
+        for element in saved_elements
+    )
+    assert [element.element_id for element in saved_elements] == [
+        "element-1",
+        "element-2",
+    ]
+
+    mock_save_mappings.assert_called_once()
+
+    saved_mappings = mock_save_mappings.call_args.kwargs["mappings"]
+
+    assert len(saved_mappings) == 2
+    assert all(
+        isinstance(mapping, ChunkElementMapping)
+        for mapping in saved_mappings
+    )
+    assert [
+        (mapping.chunk_id, mapping.element_id)
+        for mapping in saved_mappings
+    ] == [
+        ("chunk-1", "element-1"),
+        ("chunk-2", "element-2"),
+    ]
     mock_save_chunks.assert_called_once_with(
         document_id="doc-123",
         chunks=sample_chunks,
@@ -188,6 +263,9 @@ def test_document_save_failure_removes_copied_pdf(
 
 
 @patch("claimwise.ingestion.ingestion_service.update_ingestion_status")
+@patch("claimwise.ingestion.ingestion_service.delete_elements_for_document")
+@patch("claimwise.ingestion.ingestion_service.save_chunk_element_mappings")
+@patch("claimwise.ingestion.ingestion_service.save_elements")
 @patch("claimwise.ingestion.ingestion_service.delete_chunks_for_document")
 @patch("claimwise.ingestion.ingestion_service.save_chunks")
 @patch("claimwise.ingestion.ingestion_service.chunk_document")
@@ -201,6 +279,9 @@ def test_indexing_failure_marks_document_failed(
     mock_chunk_document,
     mock_save_chunks,
     mock_delete_chunks,
+    mock_save_elements,
+    mock_save_mappings,
+    mock_delete_elements,
     mock_update_status,
     ingestion_service,
     sample_pdf,
@@ -236,6 +317,9 @@ def test_indexing_failure_marks_document_failed(
 
 
 @patch("claimwise.ingestion.ingestion_service.update_ingestion_status")
+@patch("claimwise.ingestion.ingestion_service.delete_elements_for_document")
+@patch("claimwise.ingestion.ingestion_service.save_chunk_element_mappings")
+@patch("claimwise.ingestion.ingestion_service.save_elements")
 @patch("claimwise.ingestion.ingestion_service.delete_chunks_for_document")
 @patch("claimwise.ingestion.ingestion_service.save_chunks")
 @patch("claimwise.ingestion.ingestion_service.chunk_document")
@@ -249,6 +333,9 @@ def test_chunk_index_count_mismatch(
     mock_chunk_document,
     mock_save_chunks,
     mock_delete_chunks,
+    mock_save_elements,
+    mock_save_mappings,
+    mock_delete_elements,
     mock_update_status,
     ingestion_service,
     sample_pdf,
@@ -671,3 +758,151 @@ def test_recover_multiple_pending_deletions(
     assert mock_index_manager.refresh.call_count == 2
 
     assert mock_complete.call_count == 2
+
+
+@patch("claimwise.ingestion.ingestion_service.update_ingestion_status")
+@patch("claimwise.ingestion.ingestion_service.delete_elements_for_document")
+@patch("claimwise.ingestion.ingestion_service.delete_chunks_for_document")
+@patch("claimwise.ingestion.ingestion_service.save_chunk_element_mappings")
+@patch("claimwise.ingestion.ingestion_service.save_elements")
+@patch("claimwise.ingestion.ingestion_service.save_chunks")
+@patch("claimwise.ingestion.ingestion_service.chunk_document")
+@patch("claimwise.ingestion.ingestion_service.save_document")
+@patch("claimwise.ingestion.ingestion_service.create_document_metadata")
+@patch("claimwise.ingestion.ingestion_service.extract_pdf")
+def test_mapping_failure_cleans_up_persisted_data(
+    mock_extract_pdf,
+    mock_create_metadata,
+    mock_save_document,
+    mock_chunk_document,
+    mock_save_chunks,
+    mock_save_elements,
+    mock_save_mappings,
+    mock_delete_chunks,
+    mock_delete_elements,
+    mock_update_status,
+    ingestion_service,
+    sample_pdf,
+    sample_extraction,
+    sample_metadata,
+    sample_chunks,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    mock_extract_pdf.return_value = sample_extraction
+    mock_create_metadata.return_value = sample_metadata
+    mock_chunk_document.return_value = sample_chunks
+    mock_save_chunks.return_value = 2
+
+    mock_save_mappings.side_effect = RuntimeError(
+        "Mapping persistence failed"
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Mapping persistence failed",
+    ):
+        ingestion_service.ingest_pdf(sample_pdf)
+
+    mock_save_elements.assert_called_once()
+    mock_save_chunks.assert_called_once()
+    mock_save_mappings.assert_called_once()
+
+    # Qdrant indexing should not start after mapping failure.
+    mock_indexing_service.index_chunks.assert_not_called()
+
+    # All persisted data should be cleaned up.
+    mock_indexing_service.delete_document_vectors.assert_called_once_with(
+        "doc-123"
+    )
+
+    mock_delete_chunks.assert_called_once_with(
+        "doc-123",
+        database_path=None,
+    )
+
+    mock_delete_elements.assert_called_once_with(
+        "doc-123",
+        database_path=None,
+    )
+
+    # BM25 cleanup refresh should be attempted.
+    mock_index_manager.refresh.assert_called_once()
+
+    # Document should be marked as failed.
+    failed_call = mock_update_status.call_args_list[-1]
+
+    assert failed_call.kwargs["status"] == "failed"
+    assert "Mapping persistence failed" in (
+        failed_call.kwargs["error_message"]
+    )
+
+
+@patch("claimwise.ingestion.ingestion_service.update_ingestion_status")
+@patch("claimwise.ingestion.ingestion_service.delete_elements_for_document")
+@patch("claimwise.ingestion.ingestion_service.delete_chunks_for_document")
+@patch("claimwise.ingestion.ingestion_service.save_elements")
+@patch("claimwise.ingestion.ingestion_service.chunk_document")
+@patch("claimwise.ingestion.ingestion_service.save_document")
+@patch("claimwise.ingestion.ingestion_service.create_document_metadata")
+@patch("claimwise.ingestion.ingestion_service.extract_pdf")
+def test_element_persistence_failure(
+    mock_extract_pdf,
+    mock_create_metadata,
+    mock_save_document,
+    mock_chunk_document,
+    mock_save_elements,
+    mock_delete_chunks,
+    mock_delete_elements,
+    mock_update_status,
+    ingestion_service,
+    sample_pdf,
+    sample_extraction,
+    sample_metadata,
+    mock_indexing_service,
+    mock_index_manager,
+):
+    mock_extract_pdf.return_value = sample_extraction
+    mock_create_metadata.return_value = sample_metadata
+
+    mock_save_elements.side_effect = RuntimeError(
+        "Element persistence failed"
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Element persistence failed",
+    ):
+        ingestion_service.ingest_pdf(sample_pdf)
+
+    mock_save_elements.assert_called_once()
+
+    # Chunk generation must not begin.
+    mock_chunk_document.assert_not_called()
+
+    # No chunks should have been indexed.
+    mock_indexing_service.index_chunks.assert_not_called()
+
+    # Cleanup should still be attempted.
+    mock_indexing_service.delete_document_vectors.assert_called_once_with(
+        "doc-123"
+    )
+
+    mock_delete_chunks.assert_called_once_with(
+        "doc-123",
+        database_path=None,
+    )
+
+    mock_delete_elements.assert_called_once_with(
+        "doc-123",
+        database_path=None,
+    )
+
+    mock_index_manager.refresh.assert_called_once()
+
+    failed_call = mock_update_status.call_args_list[-1]
+
+    assert failed_call.kwargs["status"] == "failed"
+    assert "Element persistence failed" in (
+        failed_call.kwargs["error_message"]
+    )

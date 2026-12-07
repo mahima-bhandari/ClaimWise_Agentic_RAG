@@ -31,6 +31,18 @@ from claimwise.storage.chunk_repository import (
     delete_chunks_for_document,
     get_all_chunks,
 )
+
+from claimwise.storage.element_repository import (
+    DocumentElement,
+    save_elements,
+    delete_elements_for_document,
+)
+
+from claimwise.storage.chunk_element_repository import (
+    ChunkElementMapping,
+    save_chunk_element_mappings,
+)
+
 from claimwise.indexing.indexing_service import IndexingService
 
 
@@ -82,6 +94,25 @@ class IngestionService:
             exist_ok=True,
         )
 
+    def _create_document_elements(self, extraction_result, document_id):
+        """Convert extracted PDF elements into database elements."""
+
+        return [
+            DocumentElement(
+                element_id=element.element_id,
+                document_id=document_id,
+                page_number=element.page_number,
+                element_index=element.element_index,
+                element_type=element.element_type,
+                content_text=element.content_text,
+                bounding_box=element.bounding_box,
+                section_title=element.metadata.get("section_title"),
+                metadata=element.metadata,
+            )
+            for element in extraction_result.elements
+        ]
+    
+
     def ingest_pdf(
         self,
         pdf_path: str | Path,
@@ -92,7 +123,7 @@ class IngestionService:
 
         pdf_path = Path(pdf_path)
 
-        # Step 1: Extract PDF text.
+        # Step 1: Extract PDF content and source elements.
         extraction_result = extract_pdf(pdf_path)
 
         # Step 2: Create document metadata.
@@ -128,33 +159,73 @@ class IngestionService:
                 database_path=self.database_path,
             )
 
-            # Step 5: Create text chunks.
+            # Step 5: Convert extracted elements into storage models.
+            document_elements = [
+                DocumentElement(
+                    element_id=element.element_id,
+                    document_id=metadata.document_id,
+                    page_number=element.page_number,
+                    element_index=element.element_index,
+                    element_type=element.element_type,
+                    content_text=element.content_text,
+                    bounding_box=element.bounding_box,
+                    section_title=element.metadata.get("section_title"),
+                    metadata=element.metadata,
+                )
+                for element in extraction_result.elements
+            ]
+
+            # Step 6: Persist source elements in SQLite.
+            save_elements(
+                document_id=metadata.document_id,
+                elements=document_elements,
+                database_path=self.database_path,
+            )
+
+            # Step 7: Generate retrieval chunks.
             chunks = chunk_document(
                 extraction_result=extraction_result,
                 document_id=metadata.document_id,
             )
 
-            # Step 6: Save chunks in SQLite.
+            # Step 8: Persist chunks in SQLite.
             saved_count = save_chunks(
                 document_id=metadata.document_id,
                 chunks=chunks,
                 database_path=self.database_path,
             )
 
-            # Step 7: Generate embeddings and index in Qdrant.
-            indexed_count = self.indexing_service.index_chunks(
-                chunks
-            )
+            # Step 9: Build chunk-to-source-element relationships.
+            chunk_element_mappings = [
+                ChunkElementMapping(
+                    chunk_id=chunk.chunk_id,
+                    element_id=element_id,
+                    relationship_type="derived_from",
+                )
+                for chunk in chunks
+                for element_id in chunk.source_element_ids
+            ]
+
+            # Step 10: Persist relationships in SQLite.
+            if chunk_element_mappings:
+                save_chunk_element_mappings(
+                    mappings=chunk_element_mappings,
+                    database_path=self.database_path,
+                )
+
+            # Step 11: Generate embeddings and index chunks in Qdrant.
+            indexed_count = self.indexing_service.index_chunks(chunks)
 
             if indexed_count != saved_count:
                 raise RuntimeError(
                     "The number of indexed chunks does not match "
                     "the number of saved chunks."
                 )
-            # Step 7.5: Refresh the lexical retrieval index.
+
+            # Step 12: Refresh the lexical retrieval index.
             self.index_manager.refresh()
 
-            # Step 8: Mark ingestion as completed.
+            # Step 13: Mark ingestion as completed.
             update_ingestion_status(
                 document_id=metadata.document_id,
                 status="completed",
@@ -173,6 +244,7 @@ class IngestionService:
 
             if document_saved:
 
+                # Clean up Qdrant vectors.
                 try:
                     self.indexing_service.delete_document_vectors(
                         metadata.document_id
@@ -180,6 +252,7 @@ class IngestionService:
                 except Exception:
                     pass
 
+                # Clean up SQLite chunks.
                 try:
                     delete_chunks_for_document(
                         metadata.document_id,
@@ -188,6 +261,24 @@ class IngestionService:
                 except Exception:
                     pass
 
+                # Clean up SQLite source elements.
+                # Associated chunk-element mappings are removed
+                # automatically through foreign-key cascades.
+                try:
+                    delete_elements_for_document(
+                        metadata.document_id,
+                        database_path=self.database_path,
+                    )
+                except Exception:
+                    pass
+
+                # Rebuild BM25 in case it was refreshed before failure.
+                try:
+                    self.index_manager.refresh()
+                except Exception:
+                    pass
+
+                # Preserve the document record with failed status.
                 try:
                     update_ingestion_status(
                         document_id=metadata.document_id,
@@ -199,10 +290,12 @@ class IngestionService:
                     pass
 
             else:
+                # Document metadata was never saved.
                 if storage_path.exists():
                     storage_path.unlink()
 
             raise
+
 
 
     def _process_pending_deletion(

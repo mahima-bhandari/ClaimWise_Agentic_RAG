@@ -14,6 +14,13 @@ from claimwise.storage.chunk_repository import get_chunks_by_document
 from claimwise.retrieval.bm25_retriever import BM25Retriever
 from claimwise.retrieval.index_manager import RetrievalIndexManager
 from claimwise.storage.chunk_repository import get_all_chunks
+from claimwise.storage.element_repository import (
+    get_elements_by_document,
+)
+from claimwise.storage.chunk_element_repository import (
+    get_elements_for_chunk,
+    get_chunks_for_element,
+)
 
 def create_sample_pdf(pdf_path: Path) -> None:
     """Create a real PDF containing sample insurance policy text."""
@@ -135,6 +142,67 @@ def test_real_pdf_ingestion_pipeline(tmp_path):
 
         assert len(stored_chunks) == result.chunk_count
         assert len(stored_chunks) > 0
+        
+        # Step 8A: Verify extracted elements were saved in SQLite.
+        stored_elements = get_elements_by_document(
+            document_id,
+            database_path=database_path,
+        )
+
+        assert len(stored_elements) > 0
+
+        element_ids = {
+            element["element_id"]
+            for element in stored_elements
+        }
+
+        assert len(element_ids) == len(stored_elements)
+
+        assert all(
+            element["document_id"] == document_id
+            for element in stored_elements
+        )
+
+        # Step 8B: Verify chunk-to-element mappings.
+        all_mappings = []
+
+        for chunk in stored_chunks:
+            mappings = get_elements_for_chunk(
+                chunk["chunk_id"],
+                database_path=database_path,
+            )
+
+            assert len(mappings) > 0
+
+            assert all(
+                mapping["relationship_type"] == "derived_from"
+                for mapping in mappings
+            )
+
+            assert all(
+                mapping["element_id"] in element_ids
+                for mapping in mappings
+            )
+
+            all_mappings.extend(mappings)
+
+        # Every stored chunk should have source-element provenance.
+        assert len(all_mappings) > 0
+
+        # Step 8C: Verify reverse lookup: element -> chunks.
+        for element_id in element_ids:
+            linked_chunks = get_chunks_for_element(
+                element_id,
+                database_path=database_path,
+            )
+
+            assert len(linked_chunks) > 0
+
+            assert all(
+                linked_chunk["chunk_id"]
+                in {chunk["chunk_id"] for chunk in stored_chunks}
+                for linked_chunk in linked_chunks
+            )
 
         # Step 9: Verify semantic search using real embeddings.
         search_results = indexing_service.search(
@@ -218,6 +286,23 @@ def test_real_pdf_ingestion_pipeline(tmp_path):
         )
 
         assert remaining_chunks == []
+        
+        # Verify associated elements were deleted.
+        remaining_elements = get_elements_by_document(
+            document_id,
+            database_path=database_path,
+        )
+
+        assert remaining_elements == []
+
+        # Verify chunk-element mappings were deleted.
+        for element_id in element_ids:
+            remaining_mappings = get_chunks_for_element(
+                element_id,
+                database_path=database_path,
+            )
+
+            assert remaining_mappings == []
 
         # Verify the original PDF was deleted.
         assert not Path(result.storage_path).exists()
